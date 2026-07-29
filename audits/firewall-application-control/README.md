@@ -1,0 +1,95 @@
+# Firewall + controle de saída por aplicação: 5 formas de estar "protegido" e não estar
+
+Checklist derivado de uma auditoria real de um stack de firewall/controle de saída em desktop Linux — UFW (perímetro), um firewall de aplicação por popup (classe OpenSnitch) e um enforcement próprio em eBPF/LSM. A lição central se repete em todos os cinco achados: **"o serviço está ativo" não é a mesma coisa que "o serviço está bloqueando alguma coisa"**. Isso vale pra qualquer combinação equivalente (ex.: `nftables` + `Portmaster`/`Little Snitch`/`OpenSnitch` + um LSM eBPF próprio).
+
+## Achado 1 (crítico): firewall de aplicação rodando em modo "permitir tudo"
+
+Config do daemon (`/etc/opensnitchd/default-config.json` no caso auditado) tinha:
+
+```json
+"DefaultAction": "allow",
+"InterceptUnknown": false,
+```
+
+Com o diretório de regras salvas **vazio** (zero regras). Resultado: o daemon estava ativo, monitorando via eBPF, logando tudo — mas **nunca bloqueava nem perguntava nada**. Qualquer processo novo conectava livremente. Isso derrota o propósito central de um firewall de aplicação (allow-list explícita, negar por padrão o que não foi decidido).
+
+**Por que isso passa despercebido**: o daemon aparece `active (running)` no `systemctl status`, tem log de tráfego, tem interface gráfica funcionando — todos os sinais de "está funcionando" exceto o único que importa (`DefaultAction`). Instaladores e pacotes de distro às vezes vêm com o default mais permissivo, presumindo que o usuário vai apertar para "deny" na primeira configuração — o que não acontece se ninguém verificar o arquivo de config diretamente.
+
+**Correção**: `DefaultAction: "deny"`, `InterceptUnknown: true`, restart do daemon. Testar ao vivo (não confiar só na config escrita): abrir algo que gere conexão nova e confirmar no log que caiu em `deny`.
+
+**Efeito colateral esperado, não bug**: com zero regras pré-existentes, os primeiros minutos de uso normal geram bastante popup de decisão — cada aplicativo que nunca teve uma conexão decidida antes vai perguntar uma vez. Regras com duração "once" (o padrão comum) não persistem — se ninguém responder o popup a tempo, a conexão cai no `DefaultAction` (deny), mas nada fica gravado permanentemente; a próxima tentativa gera novo prompt.
+
+### Sub-achado: ferramentas de automação (CLI) precisam de regra permanente
+
+Sem regra salva, chamadas de CLI feitas por automação (cron, agente, script sem humano pra clicar no popup) caem em `deny` a cada nova conexão. Resolvido com regras de duração permanente para os binários específicos usados por automação:
+
+```json
+{
+  "action": "allow",
+  "duration": "always",
+  "operator": { "type": "simple", "operand": "process.path", "data": "/usr/bin/git", "sensitive": false }
+}
+```
+
+Formato de regra confirmado contra a [wiki oficial de Rules do OpenSnitch](https://github.com/evilsocket/opensnitch/wiki/Rules) antes de aplicar — vale sempre confirmar contra a documentação do projeto real em vez de assumir formato por analogia com outra ferramenta.
+
+## Achado 2: arquivo de "nomes amigáveis" de rede faltando
+
+Um arquivo opcional que dá nome legível a faixas de IP nos prompts/logs (em vez de só mostrar o IP cru) não existia — resultado: warning no log e prompts menos legíveis. Formato confirmado contra o arquivo padrão real do projeto ([`daemon/data/network_aliases.json`](https://github.com/evilsocket/opensnitch/blob/master/daemon/data/network_aliases.json)):
+
+```json
+{ "AliasName": ["cidr1", "cidr2", ...] }
+```
+
+Recriado com os defaults do próprio projeto (LAN, MULTICAST) mais as faixas específicas do ambiente do usuário — útil especialmente depois de ligar `deny` de verdade, quando os próprios servidores/serviços legítimos passam a aparecer com frequência nos logs e vale ter nome em vez de IP cru pra reconhecer rápido o que é esperado.
+
+## Achado 3: UFW — nada a corrigir, mas vale registrar como baseline confirmado
+
+Regras de "porta de atacante conhecida" (NTP, SMTP, NetBIOS, SMB, NetBus, SubSeven, BackOrifice, MSSQL, RDP, VNC, IRC, Metasploit) confirmadas presentes em IPv4 e IPv6, política padrão `deny incoming / allow outgoing`, sem nenhuma regra `ALLOW IN` inesperada. Log do kernel (`journalctl -k --grep "UFW BLOCK"`) revisado: mais de mil entradas, **100% tráfego local normal** (gateway da própria rede local e vizinhos `fe80::/10` fazendo descoberta/broadcast) — zero indício de atacante externo.
+
+**Lição de metodologia**: não basta contar quantas entradas o log de bloqueio tem — o volume por si só não diz nada sobre risco. É preciso olhar a *origem* de cada uma (rede local vs. internet) antes de decidir se algo merece investigação.
+
+## Achado 4 (incidente real durante a correção): mapa BPF de enforcement próprio tem capacidade fixa
+
+Ao tentar carregar uma lista de bloqueio grande — no caso, a [lista Spamhaus DROP](https://www.spamhaus.org/drop/drop.txt) (~1700 blocos CIDR, lista curada de netblocks sequestrados/usados por crime organizado) — num daemon próprio de enforcement em eBPF:
+
+```
+net_guard[...]: failed to update blocklist for <bloco>: No space left on device
+```
+
+Sempre no mesmo ponto do arquivo (por volta da entrada de número ~1026). **Pior do que "ignora o resto"**: o processo tratava isso como erro fatal e **saía**; o gerenciador de serviços reiniciava (`Restart=on-failure`), o processo tentava carregar o arquivo inteiro de novo, falhava exatamente no mesmo ponto, saía de novo — loop de crash infinito (`activating (auto-restart)` permanente, nunca chegando a `active (running)`).
+
+**Risco real**: durante o loop, o enforcement não fica estável — não dá pra assumir que está ativo de forma confiável nesse estado, mesmo que hooks antigos pareçam sobreviver entre tentativas. Confirmado via `bpftool prog list`: um hook independente (carregado antes do parsing da blocklist) nunca caiu, mas o hook que depende da blocklist só voltou a um estado limpo (novo id de programa, novo timestamp de carregamento) depois da correção.
+
+**Correção**: cortar a lista para ficar com margem confortável abaixo do limite observado (capacidade do mapa BPF, `max_entries`, é fixada em tempo de compilação). Confirmado estável: contador de reinícios zerado, log terminando em estado normal, hook com timestamp novo batendo com o restart bem-sucedido.
+
+**Lição pra qualquer ferramenta própria que carregue dado externo num mapa BPF**: capacidade de mapa costuma ser fixa em tempo de compilação, e falhar ao atingir o limite pode significar **crash total do processo**, não degradação graciosa (ex.: logar e pular a entrada excedente). Antes de alimentar uma lista externa grande, teste o tamanho real que o mapa aguenta — não assuma que "mais dados" é sempre seguro só porque o formato do arquivo está correto. Ver [`scripts/update-net-guard-blocklist.sh`](../../scripts/update-net-guard-blocklist.sh) neste repo para um exemplo de script que já limita o total de entradas de propósito.
+
+## Achado 5: UFW aceitava mDNS/SSDP de entrada por padrão do próprio template
+
+`/etc/ufw/before.rules` (e o equivalente IPv6, `before6.rules`) tem, por padrão do **próprio UFW** — não algo que o usuário costuma adicionar — regras fixas que aceitam entrada multicast independente da política configurada:
+
+```
+-A ufw-before-input -p udp -d 224.0.0.251 --dport 5353 -j ACCEPT   # mDNS
+-A ufw-before-input -p udp -d 239.255.255.250 --dport 1900 -j ACCEPT  # SSDP/UPnP
+```
+
+Se o serviço que responderia nessas portas (ex.: `avahi-daemon`) já está desabilitado, nada responde hoje — mas a porta continuava aceita no firewall, dependendo só da ausência de um listener pra não ser descoberta. Isso é frágil: qualquer coisa que reative um listener nessas portas no futuro herda a porta já aberta, sem passar por decisão explícita. Comentar as quatro linhas (IPv4 + IPv6) diretamente nos arquivos de template e recarregar o firewall torna o bloqueio explícito, não dependente de "nada estar escutando".
+
+## Checklist reutilizável
+
+- [ ] `ufw status verbose` — política padrão certa, sem `ALLOW IN` inesperado
+- [ ] `journalctl -k --grep "UFW BLOCK"` — origem dos bloqueios é externa de verdade ou só ruído de rede local?
+- [ ] `grep -n "5353\|1900" /etc/ufw/before*.rules` — mDNS/SSDP comentados se não usa discovery de rede (são aceitos por padrão do próprio template do UFW, independente da política configurada)
+- [ ] Configuração do firewall de aplicação — `DefaultAction`/equivalente é "negar" (não "permitir")? Modo de interceptar desconhecidos está ligado?
+- [ ] Existem regras permanentes pras ferramentas de automação que rodam sem humano pra clicar em popup?
+- [ ] Arquivo de aliases/nomes de rede existe e está atualizado com as faixas conhecidas do próprio ambiente?
+- [ ] `bpftool prog list | grep -A1 <nome-do-hook>` (ou equivalente pra qualquer enforcement BPF-LSM próprio) — hooks ativos, timestamp de carregamento recente/consistente com o boot ou último restart esperado, sem sinal de crash loop
+- [ ] `systemctl show <unit> -p NRestarts` pra qualquer daemon de enforcement próprio — contador alto ou crescendo é sinal de crash loop mesmo que o `systemctl status` pareça "ok" num snapshot único
+
+## Fontes
+
+- [OpenSnitch Wiki — Configurations](https://github.com/evilsocket/opensnitch/wiki/Configurations)
+- [OpenSnitch Wiki — Rules](https://github.com/evilsocket/opensnitch/wiki/Rules)
+- [`daemon/data/network_aliases.json` — formato oficial](https://github.com/evilsocket/opensnitch/blob/master/daemon/data/network_aliases.json)
+- [Spamhaus DROP List](https://www.spamhaus.org/drop/drop.txt) / [Spamhaus DROP FAQ](https://www.spamhaus.org/faqs/do-not-route-or-peer-drop/)

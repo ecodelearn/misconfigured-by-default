@@ -1,0 +1,6 @@
+[Unit]
+Description=Auditoria semanal de superfície de ataque systemd (misconfigured-by-default)
+
+[Service]
+Type=oneshot
+ExecStart=%h/misconfigured-by-default/scripts/systemd-surface-audit.sh
