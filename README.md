@@ -24,6 +24,7 @@ Escrito em português e inglês (`*.en.md` ao lado de cada arquivo principal); n
 
 - [`audits/firewall-application-control/`](./audits/firewall-application-control/) ([English](./audits/firewall-application-control/README.en.md)) — firewall de aplicação rodando em modo "permitir tudo" por config default, capacidade fixa de mapa BPF causando crash-loop ao carregar blocklist grande, UFW aceitando mDNS/SSDP por padrão do próprio template.
 - [`audits/desktop-surface-review/`](./audits/desktop-surface-review/) ([English](./audits/desktop-surface-review/README.en.md)) — dez lugares onde superfície de ataque se esconde num desktop Linux moderno: autostart virando unit systemd sozinho, socket SSH local ativo mesmo com o serviço desabilitado, rastreio de processo órfão via journal, isolamento de GPU, verificação direta de hooks eBPF/LSM no kernel.
+- [`audits/enforcement-drift-detection/`](./audits/enforcement-drift-detection/) ([English](./audits/enforcement-drift-detection/README.en.md)) — a pergunta que vem depois de corrigir tudo: como saber, meses depois, que continua corrigido? Risco de drift acompanha **onde** a mitigação está gravada (arquivo de pacote reverte, arquivo seu sobrevive), por que indeterminado nunca pode virar OK, o teste diferencial que de fato prova enforcement, e seis armadilhas que só aparecem rodando contra o estado real da máquina.
 
 ## Estudos de arquitetura
 
