@@ -115,6 +115,47 @@ Most package managers let you declare that a file must never be overwritten
 that the manager writes the new version alongside instead of on top. Pair it with
 a check that warns when a new version is pending review.
 
+## A third way to regress: incident remediation covering only the symptom that broke
+
+The two categories above (package file vs. your own file) don't exhaust the ways
+a mitigation can disappear. A third case, seen in practice: a documented baseline
+had **four** processes with a permanent network rule. One of them had a stale
+binary path (the same pattern as the "rule derived from historical log" finding
+above) and broke an essential tool. The fix script, written under pressure to get
+the tool back online, **only rewrote the rule for the process that broke** —
+fixed the symptom, confirmed "fixed", and moved on.
+
+The other three processes from the same documented baseline were **never
+recreated**. No alarm fired, because nothing was "broken" in the obvious sense —
+each one kept working, just through repeated manual approval (a popup) instead of
+a permanent rule. The gap stayed invisible for weeks: no symptom, just a
+recurring annoyance (approve the same popup again) easy to blame on "that process
+that always asks" rather than recognize as baseline regression.
+
+**Why this isn't caught by the `pacman -Qii`/`dpkg --verify` check from the
+previous section**: that check detects a file reverted from the package. This
+case is different — the file itself was never recreated after being deleted
+during an earlier incident; there's no "original version" to compare against via
+package metadata, because the source of truth is a decision/document, not a file
+any manager tracks.
+
+**Mitigation that generalizes**: after any incident-fix script, the final step
+isn't "the symptom is gone" — it's **diffing the resulting state against the
+entire documented baseline**, not just the item that broke. If the baseline says
+"N processes with a permanent rule", the verification script lists the N expected
+names and fails explicitly if any is missing, instead of only testing that the
+fixed process now works:
+
+```bash
+# bad: only confirms the symptom is gone
+command-that-depended-on-the-fixed-process --version
+
+# better: checks the whole baseline, naming each expected item
+for rule in item-a item-b item-c item-d; do
+  test -f "/path/to/rules/${rule}.json" || echo "MISSING: $rule"
+done
+```
+
 ## Verification: only a differential test proves enforcement
 
 After turning on a restrictive policy, the instinct is to test that "what should
@@ -259,6 +300,7 @@ noise. The `1` makes the unit fail, so it shows up in
 - [ ] Does the firewall policy check cover IPv4 **and** IPv6?
 - [ ] Is the baseline accepted in the same environment the scheduled run uses?
 - [ ] Does a monitor failure produce a visible signal, or does it stay in the log?
+- [ ] After any incident fix, was the **entire** documented baseline checked — not just the item that broke?
 
 ## Sources
 

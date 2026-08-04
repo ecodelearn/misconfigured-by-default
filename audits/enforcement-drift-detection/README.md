@@ -117,6 +117,50 @@ O efeito é o gerenciador passar a gravar a versão nova ao lado, em vez de por
 cima. Combine com um check que avise quando houver uma versão nova pendente de
 revisão.
 
+## Um terceiro jeito de regredir: remediação de incidente cobrindo só o sintoma que quebrou
+
+As duas categorias acima (arquivo de pacote vs. arquivo seu) não esgotam os
+jeitos de uma mitigação sumir. Um terceiro caso, visto na prática: um baseline
+documentado tinha **quatro** processos com regra de rede permanente. Um deles
+tinha o caminho do binário desatualizado (o mesmo padrão do achado "regra
+derivada de log histórico", acima) e quebrou uma ferramenta essencial. O
+script de correção, escrito sob pressão pra devolver a ferramenta ao ar,
+**reescreveu só a regra do processo que quebrou** — resolveu o sintoma,
+confirmou "corrigido" e seguiu em frente.
+
+Os outros três processos do mesmo baseline documentado **nunca foram
+recriados**. Nenhum alarme disparou, porque nada estava "quebrado" no sentido
+óbvio — cada um continuava funcionando, só que via aprovação manual repetida
+(popup) em vez de regra permanente. O gap ficou invisível por semanas: sintoma
+nenhum, só um incômodo recorrente (aprovar o mesmo popup de novo) fácil de
+atribuir a "esse processo que sempre pede" em vez de reconhecer como
+regressão de baseline.
+
+**Por que isso não é coberto pelo check de `pacman -Qii`/`dpkg --verify` da
+seção anterior**: aquele check detecta arquivo revertido a partir do pacote.
+Este caso é diferente — o arquivo em si nunca foi recriado após ser apagado
+num incidente anterior; não há "versão original" pra comparar via metadado de
+pacote, porque a fonte de verdade é uma decisão/documento, não um arquivo
+gerenciado por gerenciador nenhum.
+
+**Mitigação que generaliza**: depois de qualquer script de correção de
+incidente, o passo final não é "o sintoma sumiu" — é **diferenciar o estado
+resultante contra o baseline documentado inteiro**, não só contra o item que
+quebrou. Se o baseline diz "N processos com regra permanente", o script de
+verificação lista os N nomes esperados e falha explicitamente se algum
+estiver faltando, em vez de só testar que o processo corrigido agora
+funciona:
+
+```bash
+# ruim: só confirma que o sintoma sumiu
+comando-que-dependia-do-processo-corrigido --version
+
+# melhor: confere o baseline inteiro, nomeando cada item esperado
+for regra in item-a item-b item-c item-d; do
+  test -f "/caminho/das/regras/${regra}.json" || echo "FALTANDO: $regra"
+done
+```
+
 ## Verificação: só um teste diferencial prova enforcement
 
 Depois de ligar uma política restritiva, o instinto é testar que "o que deve
@@ -263,6 +307,7 @@ qualquer barra de status que leia units falhas.
 - [ ] A verificação da política de firewall cobre IPv4 **e** IPv6?
 - [ ] O baseline é aceito no mesmo ambiente em que a execução agendada roda?
 - [ ] Falha do monitor produz sinal visível, ou fica só no log?
+- [ ] Depois de qualquer correção de incidente, o baseline documentado **inteiro** foi conferido — não só o item que quebrou?
 
 ## Fontes
 

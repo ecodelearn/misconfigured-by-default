@@ -1,4 +1,4 @@
-# Firewall + per-application egress control: 5 ways to be "protected" and not be
+# Firewall + per-application egress control: 6 ways to be "protected" and not be
 
 *[Leia em português](./README.md)*
 
@@ -78,6 +78,23 @@ Always at the same point in the file (around entry ~1026). **Worse than "ignore 
 
 If the service that would answer on these ports (e.g. `avahi-daemon`) is already disabled, nothing responds today — but the port stayed accepted in the firewall, relying only on the absence of a listener to stay undiscoverable. That's fragile: anything that re-enables a listener on those ports in the future inherits the already-open port, without going through an explicit decision. Commenting out the four lines (IPv4 + IPv6) directly in the template files and reloading the firewall makes the block explicit, no longer dependent on "nothing is listening".
 
+## Finding 6: writing straight to the daemon's rule file races its own live-reload
+
+Tools in this class often watch their own saved-rules directory and reload on any detected change — including rewriting the file themselves (delete+recreate) as part of internal normalization. An external script that only does an atomic file replace (`mv`) followed by a permission fix (`chmod`) can collide with that rewrite: the `chmod` lands exactly in the window where the daemon deleted the file to recreate it, and fails with "file not found" — even though the preceding `mv` returned success seconds earlier.
+
+**How to confirm it's the daemon, not a bug in your own script**: compare the number and type of filesystem events produced by an isolated, identical operation (same source, same destination, overwriting an existing file, same filesystem) against the events seen during the real operation, using `inotifywait` on the rules directory:
+
+```bash
+inotifywait -m -e create,delete,modify,attrib,moved_to,moved_from \
+  --format '%T %e %w%f' --timefmt '%H:%M:%S' /path/to/rules/directory/
+```
+
+A plain `mv` that overwrites an existing file on the same filesystem produces **`MOVED_TO` + `ATTRIB`** (2 events) — never separate `DELETE`/`CREATE`, because it's a single atomic `rename()` syscall. If the real operation produces extra events of the form `DELETE`→`CREATE`→`MODIFY`→`ATTRIB` (repeated, in the same instant), that's a sign another process is reacting to the change and rewriting the file on its own.
+
+**Why this is treacherous to diagnose**: the symptom looks like an intermittent permission bug or random file corruption — the script fails on different runs, sometimes cleanly. Without the control test above, it's easy to spend time reviewing your own script's logic (which is correct) instead of suspecting the daemon.
+
+**Mitigation**: tolerate the race with a short, bounded retry (retry the operation for up to a second, in 100-200ms steps) before declaring failure — in practice the daemon finishes rewriting almost instantly and preserves the content. The safer alternative, when the operation isn't urgent, is to stop the daemon, edit the file, and restart it — eliminating the race entirely.
+
 ## Reusable checklist
 
 - [ ] `ufw status verbose` — correct default policy, no unexpected `ALLOW IN`
@@ -88,6 +105,7 @@ If the service that would answer on these ports (e.g. `avahi-daemon`) is already
 - [ ] Does the network-aliases file exist and match your environment's known ranges?
 - [ ] `bpftool prog list | grep -A1 <hook-name>` (or equivalent for any custom BPF-LSM enforcement) — hooks active, load timestamp recent/consistent with boot or last expected restart, no sign of a crash loop
 - [ ] `systemctl show <unit> -p NRestarts` for any custom enforcement daemon — a high or growing counter is a crash-loop signal even when `systemctl status` looks fine in a single snapshot
+- [ ] Have scripts that write rule files directly (outside the daemon's API/GUI) been tested against its live-reload behavior — race-tolerant retry, or daemon stopped during the edit?
 
 ## Sources
 

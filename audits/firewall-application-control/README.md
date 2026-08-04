@@ -1,4 +1,4 @@
-# Firewall + controle de saída por aplicação: 5 formas de estar "protegido" e não estar
+# Firewall + controle de saída por aplicação: 6 formas de estar "protegido" e não estar
 
 Checklist derivado de uma auditoria real de um stack de firewall/controle de saída em desktop Linux — UFW (perímetro), um firewall de aplicação por popup (classe OpenSnitch) e um enforcement próprio em eBPF/LSM. A lição central se repete em todos os cinco achados: **"o serviço está ativo" não é a mesma coisa que "o serviço está bloqueando alguma coisa"**. Isso vale pra qualquer combinação equivalente (ex.: `nftables` + `Portmaster`/`Little Snitch`/`OpenSnitch` + um LSM eBPF próprio).
 
@@ -76,6 +76,23 @@ Sempre no mesmo ponto do arquivo (por volta da entrada de número ~1026). **Pior
 
 Se o serviço que responderia nessas portas (ex.: `avahi-daemon`) já está desabilitado, nada responde hoje — mas a porta continuava aceita no firewall, dependendo só da ausência de um listener pra não ser descoberta. Isso é frágil: qualquer coisa que reative um listener nessas portas no futuro herda a porta já aberta, sem passar por decisão explícita. Comentar as quatro linhas (IPv4 + IPv6) diretamente nos arquivos de template e recarregar o firewall torna o bloqueio explícito, não dependente de "nada estar escutando".
 
+## Achado 6: escrever direto no arquivo de regra do daemon corre contra o próprio live-reload dele
+
+Ferramentas dessa classe frequentemente observam o próprio diretório de regras salvas e recarregam ao detectar qualquer mudança — inclusive reescrevendo o arquivo por conta própria (apagar+recriar) como parte da normalização interna. Um script externo que só faz uma substituição atômica de arquivo (`mv`) seguida de ajuste de permissão (`chmod`) pode colidir com essa reescrita: o `chmod` roda exatamente na janela em que o daemon apagou o arquivo pra recriar, e falha com "arquivo não existe" — mesmo o `mv` anterior tendo retornado sucesso segundos antes.
+
+**Como confirmar que é o daemon, não um bug do próprio script**: compare o número e o tipo de eventos de filesystem gerados por uma operação isolada idêntica (mesma origem, mesmo destino, sobrescrita de arquivo existente, mesmo filesystem) contra os eventos observados na operação real, usando `inotifywait` no diretório de regras:
+
+```bash
+inotifywait -m -e create,delete,modify,attrib,moved_to,moved_from \
+  --format '%T %e %w%f' --timefmt '%H:%M:%S' /caminho/do/diretorio/de/regras/
+```
+
+Um `mv` simples que sobrescreve um arquivo existente no mesmo filesystem gera **`MOVED_TO` + `ATTRIB`** (2 eventos) — nunca `DELETE`/`CREATE` separados, porque é uma única chamada de sistema `rename()` atômica. Se a operação real gerar eventos a mais do tipo `DELETE`→`CREATE`→`MODIFY`→`ATTRIB` (repetidos, no mesmo instante), é sinal de que outro processo está reagindo à mudança e reescrevendo o arquivo por conta própria.
+
+**Por que isso é traiçoeiro de diagnosticar**: o sintoma parece um bug de permissão intermitente ou corrupção aleatória de arquivo — o script falha em execuções diferentes, às vezes de forma limpa. Sem o teste de controle acima, é fácil gastar tempo revisando a lógica do próprio script (que está correta) em vez de suspeitar do daemon.
+
+**Mitigação**: tolerar a corrida com um retry curto e limitado (repetir a operação por até 1 segundo, em passos de 100-200ms) antes de declarar falha — na prática, o daemon termina de reescrever quase instantaneamente e o conteúdo é preservado. A alternativa mais segura, quando a operação não é urgente, é parar o daemon, editar o arquivo, e religar — eliminando a corrida por completo.
+
 ## Checklist reutilizável
 
 - [ ] `ufw status verbose` — política padrão certa, sem `ALLOW IN` inesperado
@@ -86,6 +103,7 @@ Se o serviço que responderia nessas portas (ex.: `avahi-daemon`) já está desa
 - [ ] Arquivo de aliases/nomes de rede existe e está atualizado com as faixas conhecidas do próprio ambiente?
 - [ ] `bpftool prog list | grep -A1 <nome-do-hook>` (ou equivalente pra qualquer enforcement BPF-LSM próprio) — hooks ativos, timestamp de carregamento recente/consistente com o boot ou último restart esperado, sem sinal de crash loop
 - [ ] `systemctl show <unit> -p NRestarts` pra qualquer daemon de enforcement próprio — contador alto ou crescendo é sinal de crash loop mesmo que o `systemctl status` pareça "ok" num snapshot único
+- [ ] Scripts que escrevem regra direto no arquivo (fora da API/GUI do daemon) foram testados contra o comportamento de live-reload dele — retry tolerante à corrida, ou daemon parado durante a edição?
 
 ## Fontes
 
