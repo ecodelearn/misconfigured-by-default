@@ -1,6 +1,6 @@
-# Firewall + controle de saída por aplicação: 6 formas de estar "protegido" e não estar
+# Firewall + controle de saída por aplicação: 7 formas de estar "protegido" e não estar
 
-Checklist derivado de uma auditoria real de um stack de firewall/controle de saída em desktop Linux — UFW (perímetro), um firewall de aplicação por popup (classe OpenSnitch) e um enforcement próprio em eBPF/LSM. A lição central se repete em todos os cinco achados: **"o serviço está ativo" não é a mesma coisa que "o serviço está bloqueando alguma coisa"**. Isso vale pra qualquer combinação equivalente (ex.: `nftables` + `Portmaster`/`Little Snitch`/`OpenSnitch` + um LSM eBPF próprio).
+Checklist derivado de uma auditoria real de um stack de firewall/controle de saída em desktop Linux — UFW (perímetro), um firewall de aplicação por popup (classe OpenSnitch) e um enforcement próprio em eBPF/LSM. A lição central se repete em todos os sete achados: **"o serviço está ativo" não é a mesma coisa que "o serviço está bloqueando alguma coisa"**. Isso vale pra qualquer combinação equivalente (ex.: `nftables` + `Portmaster`/`Little Snitch`/`OpenSnitch` + um LSM eBPF próprio).
 
 ## Achado 1 (crítico): firewall de aplicação rodando em modo "permitir tudo"
 
@@ -93,6 +93,40 @@ Um `mv` simples que sobrescreve um arquivo existente no mesmo filesystem gera **
 
 **Mitigação**: tolerar a corrida com um retry curto e limitado (repetir a operação por até 1 segundo, em passos de 100-200ms) antes de declarar falha — na prática, o daemon termina de reescrever quase instantaneamente e o conteúdo é preservado. A alternativa mais segura, quando a operação não é urgente, é parar o daemon, editar o arquivo, e religar — eliminando a corrida por completo.
 
+## Achado 7 (incidente real, meses depois do Achado 4): o processo morria em silêncio no suspend/resume, sem crash-loop nenhum pra avisar
+
+Meses depois de fechar o Achado 4, o mesmo daemon de enforcement em eBPF apareceu `inactive (dead)` — sem nenhuma linha de erro, sem crash-loop, `NRestarts=0`. Quem pegou foi um monitor de drift de enforcement (ver [`audits/enforcement-drift-detection/`](../enforcement-drift-detection/)) rodando periodicamente, não um alarme do próprio serviço.
+
+O loop principal do daemon, em C, tinha esse formato:
+
+```c
+while (!exiting) {                      /* exiting só vira 1 dentro do handler de SIGINT/SIGTERM */
+    err = ring_buffer__poll(rb, 100);   /* usa epoll_wait() por baixo */
+    if (err == -EINTR) {
+        err = 0;
+        break;                          /* trata QUALQUER EINTR como pedido de saída */
+    }
+    ...
+}
+```
+
+**A causa não é o sinal que o processo trata — é o que `epoll_wait()` faz com qualquer sinal.** `epoll_wait()` retorna `-EINTR` sempre que *alguma* entrega de sinal interrompe a chamada bloqueada, independente de existir um handler de verdade instalado para aquele sinal específico. O mecanismo interno do freezer do kernel, usado pra congelar processos em espaço de usuário durante o ciclo de suspend/resume (`Freezing user space processes` / `Restarting tasks` no log do kernel), passa por esse mesmo caminho. O código acima não distinguia "recebi o sinal que trato de verdade" de "uma chamada bloqueada foi interrompida por qualquer motivo" — tratava os dois como "hora de sair", e saía com `exit(0)`.
+
+**Por que isso não vira crash-loop (e por que isso é pior de detectar que o Achado 4)**: `exit(0)` é sucesso do ponto de vista do gerenciador de serviços. `Restart=on-failure` só reage a saída com código diferente de zero ou morte por sinal — uma saída "limpa" não conta como falha, então o processo simplesmente fica parado, sem nenhum reinício automático, sem contador de reinícios subindo, sem nenhuma das pistas que o Achado 4 deixava (`activating (auto-restart)` permanente). O estado final — `inactive (dead)`, `NRestarts=0`, log terminando sem mensagem de erro — é indistinguível de alguém ter parado o serviço de propósito com `systemctl stop`.
+
+**Confirmação de que é race, não morte garantida a cada suspend**: cruzando o histórico de suspend/resume do kernel com o histórico do próprio serviço, as quedas batiam no segundo exato do `Waking up from system sleep state S3` — mas nem todo ciclo de suspend derrubava o processo. Isso é esperado de uma race: o `epoll_wait()` só está de fato bloqueado (e portanto vulnerável a ser interrompido) numa fração do tempo — no resto, ou não tem chamada em voo, ou o retorno chega fora da janela de freeze. Um daemon que dorme mais tempo bloqueado no poll (timeout maior, ou tráfego mais raro fazendo o `poll` ficar parado por mais tempo) teria uma janela de exposição maior, não menor.
+
+**Correção**: distinguir os dois casos. Só o flag setado pelo handler de sinal de verdade deve decidir se o loop termina; `EINTR` sem isso é "tenta de novo":
+
+```c
+if (err == -EINTR) {
+    err = 0;
+    continue;   /* deixa o while (!exiting) decidir — não sai por conta própria */
+}
+```
+
+**Lição pra qualquer daemon com loop de poll/epoll manual, especialmente um de enforcement que precisa ficar de pé o tempo todo**: `EINTR` significa "uma chamada de sistema bloqueada foi interrompida por um sinal", nunca "o sinal que você espera chegou". Confundir os dois é fácil quando só se testa com `kill -TERM` na mão — o `SIGTERM` de teste sempre bate no mesmo branch que o `EINTR` "de verdade" trataria, então o bug fica invisível em qualquer teste manual e só aparece meses depois, num evento de sistema que ninguém pensou em testar (suspend/resume, mudança de fuso horário do NTP, `ptrace` de uma ferramenta de profiling, qualquer coisa que entregue sinal ao processo). Trate `EINTR` como "repete a chamada", e decida "hora de sair" só por um flag próprio que só o handler do sinal que você realmente trata pode setar. E, como rede de segurança separada — não como substituto do fix —, `Restart=on-failure` tem um ponto cego estrutural pra esse tipo de bug: se o daemon nunca deveria terminar sozinho fora de receber um sinal real de shutdown, `Restart=always` fecha esse ponto cego sem custo (reinicia até em saída "bem-sucedida" inesperada).
+
 ## Checklist reutilizável
 
 - [ ] `ufw status verbose` — política padrão certa, sem `ALLOW IN` inesperado
@@ -104,6 +138,8 @@ Um `mv` simples que sobrescreve um arquivo existente no mesmo filesystem gera **
 - [ ] `bpftool prog list | grep -A1 <nome-do-hook>` (ou equivalente pra qualquer enforcement BPF-LSM próprio) — hooks ativos, timestamp de carregamento recente/consistente com o boot ou último restart esperado, sem sinal de crash loop
 - [ ] `systemctl show <unit> -p NRestarts` pra qualquer daemon de enforcement próprio — contador alto ou crescendo é sinal de crash loop mesmo que o `systemctl status` pareça "ok" num snapshot único
 - [ ] Scripts que escrevem regra direto no arquivo (fora da API/GUI do daemon) foram testados contra o comportamento de live-reload dele — retry tolerante à corrida, ou daemon parado durante a edição?
+- [ ] Loop de poll/epoll de qualquer daemon próprio distingue `EINTR` do sinal que ele trata de verdade (`continue`, não `break`/`exit`), ou qualquer sinal — inclusive o freezer do kernel no suspend/resume — derruba o processo em silêncio?
+- [ ] Pra esse mesmo daemon, `Restart=` é `always`, não só `on-failure`? Uma saída limpa (`exit(0)`) não é falha do ponto de vista do systemd, e um bug desse tipo não gera crash-loop nem contador de reinício pra avisar.
 
 ## Fontes
 
@@ -111,3 +147,6 @@ Um `mv` simples que sobrescreve um arquivo existente no mesmo filesystem gera **
 - [OpenSnitch Wiki — Rules](https://github.com/evilsocket/opensnitch/wiki/Rules)
 - [`daemon/data/network_aliases.json` — formato oficial](https://github.com/evilsocket/opensnitch/blob/master/daemon/data/network_aliases.json)
 - [Spamhaus DROP List](https://www.spamhaus.org/drop/drop.txt) / [Spamhaus DROP FAQ](https://www.spamhaus.org/faqs/do-not-route-or-peer-drop/)
+- [`epoll_wait(2)` — seção sobre `EINTR`](https://man7.org/linux/man-pages/man2/epoll_wait.2.html)
+- [Kernel docs — Freezing of Tasks](https://www.kernel.org/doc/html/latest/power/freezing-of-tasks.html)
+- [`systemd.service` — semântica de `Restart=`](https://www.freedesktop.org/software/systemd/man/systemd.service.html#Restart=)
